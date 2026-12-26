@@ -3,6 +3,7 @@
    The stub counts how many times each function is translated while a two-thread background pool and four application
    threads ask for the same functions at once. Exit status 0 when every arm holds. */
 #include <stdio.h>
+#include <stdint.h>
 #include <stdatomic.h>
 #include <unistd.h>
 #include "nvmtl_pretranslate.h"
@@ -17,26 +18,25 @@ static int fails;
 static void arm(const char *what, int ok) { printf("%s  %s\n", ok ? "ok  " : "FAIL", what); if (!ok) fails++; }
 
 static atomic_int failed[NFN];          /* 1 once a refusal is remembered, as the plugin does, so it is not retried */
-static int *results[NFN];               /* the "cache" payload: a heap int holding i + 1000 */
+static int results[NFN];                /* immutable payload, safe even for racing control writers */
 static void *keep(void *p) { return p; }
 
 /* what the plugin's library entry does: cache lookup, then single-flight, with the cache checked again by the owner */
 static int *get(int i)
 {
-    if (atomic_load(&stored[i])) return results[i];
+    if (atomic_load(&stored[i])) return &results[i];
     if (atomic_load(&failed[i])) return NULL;
     char key[16]; snprintf(key, sizeof key, "fn%d", i);
     void *r = NULL;
     if (!naive && !nvmtl_sf_begin(&sf, key, 1, &r)) return r;
     if (atomic_load(&failed[i])) { if (!naive) { nvmtl_sf_publish(&sf, key, NULL); nvmtl_sf_retire(&sf, key); } return NULL; }
-    if (atomic_load(&stored[i])) { if (!naive) { nvmtl_sf_publish(&sf, key, results[i]); nvmtl_sf_retire(&sf, key); } return results[i]; }
+    if (atomic_load(&stored[i])) { if (!naive) { nvmtl_sf_publish(&sf, key, &results[i]); nvmtl_sf_retire(&sf, key); } return &results[i]; }
     atomic_fetch_add(&translated[i], 1);
     usleep(200 + (unsigned)(i * 37 % 400));            /* translation takes time */
-    int *spv = NULL;
-    if (i != FAILING) { spv = malloc(sizeof *spv); *spv = i + 1000; }
+    int *spv = i == FAILING ? NULL : &results[i];
     if (!naive) nvmtl_sf_publish(&sf, key, spv);
     usleep(300);                                        /* the cache file is written some time after the translation */
-    results[i] = spv; atomic_store(&stored[i], spv != NULL); atomic_store(&failed[i], spv == NULL);
+    atomic_store(&stored[i], spv != NULL); atomic_store(&failed[i], spv == NULL);
     if (!naive) nvmtl_sf_retire(&sf, key);
     return spv;
 }
@@ -54,15 +54,18 @@ static void *app_thread(void *arg)
 }
 static int run(void)
 {
-    memset(results, 0, sizeof results);
+    for (int i = 0; i < NFN; i++) results[i] = i + 1000;
     for (int i = 0; i < NFN; i++) { atomic_store(&translated[i], 0); atomic_store(&stored[i], 0); atomic_store(&failed[i], 0); }
     atomic_store(&app_bad, 0);
-    static nvmtl_pool pool; nvmtl_pool_init(&pool, 2, 1);
-    for (int i = 0; i < NFN; i++) nvmtl_pool_submit(&pool, bg_job, (void *)(intptr_t)i);
+    /* Pool workers are detached and stay alive. Never reinitialize their mutex or condition. */
+    static nvmtl_pool pools[2];
+    nvmtl_pool *pool = &pools[naive];
+    nvmtl_pool_init(pool, 2, 1);
+    for (int i = 0; i < NFN; i++) nvmtl_pool_submit(pool, bg_job, (void *)(intptr_t)i);
     pthread_t t[4];
     for (int k = 0; k < 4; k++) pthread_create(&t[k], NULL, app_thread, (void *)(intptr_t)k);
     for (int k = 0; k < 4; k++) pthread_join(t[k], NULL);
-    nvmtl_pool_drain(&pool);
+    nvmtl_pool_drain(pool);
     int twice = 0, never = 0;
     for (int i = 0; i < NFN; i++) { int c = atomic_load(&translated[i]); if (c > 1) twice++; if (c == 0) never++; }
     printf("     translated: %d functions, %d more than once, %d never\n", NFN, twice, never);

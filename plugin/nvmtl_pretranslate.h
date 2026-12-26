@@ -20,6 +20,10 @@
 
 typedef struct nvmtl_sf_entry {
     char *key; int done, retired, waiters; void *result;
+    /* 2026-12-26: initialize only on contention. If initialization fails, all waiters
+       for this entry use the flight's shared condition instead. */
+    pthread_cond_t ready;
+    int has_ready;
     struct nvmtl_sf_entry *next;
 } nvmtl_sf_entry;
 
@@ -39,28 +43,41 @@ static inline nvmtl_sf_entry *nvmtl_sf_find(nvmtl_sf *s, const char *key)
     return NULL;
 }
 
+/* Called under mu, once the retired entry has no waiters left. */
+static inline void nvmtl_sf_dispose(nvmtl_sf *s, nvmtl_sf_entry *e)
+{
+    if (e->has_ready) pthread_cond_destroy(&e->ready);
+    if (e->result && s->release) s->release(e->result);
+    free(e->key); free(e);
+}
+
 /* Returns 1 when the caller now owns the job for `key` (it must call publish, then retire). Returns 0 when somebody else
    owns or owned it: with wait != 0 this blocks until the result is published and *result receives a retained copy
-   (NULL when the owner failed); with wait == 0 it returns 0 at once with *result NULL and does not wait. */
+   (NULL when the owner failed); with wait == 0 it returns 0 at once with *result NULL and does not wait.
+   Failure to allocate a new entry also returns 0 and a NULL result. */
 static inline int nvmtl_sf_begin(nvmtl_sf *s, const char *key, int wait, void **result)
 {
     if (result) *result = NULL;
     pthread_mutex_lock(&s->mu);
     nvmtl_sf_entry *e = nvmtl_sf_find(s, key);
     if (!e) {
-        e = calloc(1, sizeof *e); e->key = strdup(key); e->next = s->head; s->head = e;
+        e = calloc(1, sizeof *e);
+        if (!e || !(e->key = strdup(key))) {
+            free(e);
+            pthread_mutex_unlock(&s->mu);
+            return 0;
+        }
+        e->next = s->head; s->head = e;
         pthread_mutex_unlock(&s->mu);
         return 1;
     }
     if (wait) {
+        if (!e->done && !e->waiters) e->has_ready = pthread_cond_init(&e->ready, NULL) == 0;
         e->waiters++;
-        while (!e->done) pthread_cond_wait(&s->cv, &s->mu);
+        while (!e->done) pthread_cond_wait(e->has_ready ? &e->ready : &s->cv, &s->mu);
         if (result) *result = (e->result && s->retain) ? s->retain(e->result) : e->result;
         e->waiters--;
-        if (e->retired && !e->waiters) {   /* the owner retired while this caller was still reading */
-            if (e->result && s->release) s->release(e->result);
-            free(e->key); free(e);
-        }
+        if (e->retired && !e->waiters) nvmtl_sf_dispose(s, e);
     }
     pthread_mutex_unlock(&s->mu);
     return 0;
@@ -71,8 +88,12 @@ static inline void nvmtl_sf_publish(nvmtl_sf *s, const char *key, void *result)
 {
     pthread_mutex_lock(&s->mu);
     nvmtl_sf_entry *e = nvmtl_sf_find(s, key);
-    if (e) { e->result = (result && s->retain) ? s->retain(result) : result; e->done = 1; }
-    pthread_cond_broadcast(&s->cv);
+    if (e) {
+        e->result = (result && s->retain) ? s->retain(result) : result;
+        e->done = 1;
+        /* Only callers waiting for this shader can make progress. */
+        if (e->waiters) pthread_cond_broadcast(e->has_ready ? &e->ready : &s->cv);
+    }
     pthread_mutex_unlock(&s->mu);
 }
 
@@ -85,7 +106,7 @@ static inline void nvmtl_sf_retire(nvmtl_sf *s, const char *key)
     nvmtl_sf_entry *e = *pp;
     if (e) {
         *pp = e->next; e->retired = 1;
-        if (!e->waiters) { if (e->result && s->release) s->release(e->result); free(e->key); free(e); }
+        if (!e->waiters) nvmtl_sf_dispose(s, e);
     }
     pthread_mutex_unlock(&s->mu);
 }
