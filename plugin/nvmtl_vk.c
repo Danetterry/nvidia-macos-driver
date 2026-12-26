@@ -2614,7 +2614,7 @@ static void nvmtl_commit_image(nvk_image *image)
         const uint64_t bsize = image->placed ? image->hz_len : image->alloc;   // placed: the bound range inside the heap; else the image's own allocation
         uint64_t avail = 0;
         pthread_mutex_lock(&g_mm_lock); nvmtl_mb_find(&g_mb, image->img, &bmem, &boff);   // the bind the image got, whichever path made it
-        { const nvmtl_mm_entry *me = nvmtl_mm_by_mem(&g_mm, bmem); if (me && !me->died && me->size > boff) avail = me->size - boff; }
+        { const nvmtl_mm_entry *me = nvmtl_mm_lookup(&g_mm, bmem); if (me && !me->died && me->size > boff) avail = me->size - boff; }
         pthread_mutex_unlock(&g_mm_lock);
         const uint32_t id = nvmtl_im_add(&g_im, image->img, bmem, boff, bsize, image->view, image->w, image->h, image->fmt, image->storage, image->placed ? 1u : 0u, image->pool ? 1u : 0u, g_cmd_submitted);
         nvmtl_im_set_params(&g_im, id, image->layers ? image->layers : 1, image->mips ? image->mips : 1, image->vkflags, image->usage, image->samples, avail);
@@ -6439,7 +6439,7 @@ static void nvmtl_live_relabel(nvk_buffer *b, uint32_t kind)
 static int nvmtl_loss_mutex_lock(pthread_mutex_t *m, const char *name)
 {
     if (nvmtl_fx_lock_bounded(m, 250)) return 1;
-    nvlog_every("fault context: %s is held by another thread (250 ms) - this section reads without it", name);
+    nvlog_every("fault context: %s is held by another thread (250 ms) - continuing with limited diagnostics", name);
     return 0;
 }
 static void nvmtl_igw_report(const nvk_cmdbuf *c, FILE *f);
@@ -6487,7 +6487,7 @@ static void nvmtl_fault_tic_scan(const void *view, const char *what, FILE *f)
     for (unsigned i = 0; i + 8 <= 192 && found < 3; i++) {
         const uint64_t addr = ((uint64_t)(w[i + 1] & 0x1FFFFFFu) << 32) | (w[i] & 0xFFFFFE00u);   // TEXHEAD_V2_BL: bits 31:9 in word 0, 56:32 in word 1
         if (addr < 0x10000) continue;
-        const int lm = nvmtl_fx_lock_bounded(&g_mm_lock, 50); const nvmtl_mm_entry *m = nvmtl_mm_at(&g_mm, addr); const nvmtl_mm_entry mc = m ? *m : (nvmtl_mm_entry){0}; if (lm) pthread_mutex_unlock(&g_mm_lock);
+        const int lm = nvmtl_fx_lock_bounded(&g_mm_lock, 50); const nvmtl_mm_entry *m = lm ? nvmtl_mm_at(&g_mm, addr) : NULL; const nvmtl_mm_entry mc = m ? *m : (nvmtl_mm_entry){0}; if (lm) pthread_mutex_unlock(&g_mm_lock);
         if (!mc.mem) continue;
         char lv[40]; nvmtl_mm_liveness(mc.died, lv, sizeof lv);
         snprintf(line, sizeof line, "fault context:     %s view %p descriptor words at +%u: address 0x%llx = %s memory %p (base 0x%llx, size %llu, %s) + %llu; words %08x %08x %08x %08x %08x %08x %08x %08x",
@@ -6718,7 +6718,10 @@ static void nvmtl_tabshadow_census(FILE *f)
 static void nvmtl_fault_tic_line(const char *what, const uint32_t w[8], uint64_t expected, char *line, size_t cap)
 {
     nvmtl_tic t; nvmtl_tic_decode(w, &t); char mem[300];
-    const int lm = nvmtl_fx_lock_bounded(&g_mm_lock, 50); nvmtl_mm_describe(&g_mm, t.addr, mem, sizeof mem); if (lm) pthread_mutex_unlock(&g_mm_lock);
+    if (nvmtl_fx_lock_bounded(&g_mm_lock, 50)) {
+        nvmtl_mm_describe(&g_mm, t.addr, mem, sizeof mem);
+        pthread_mutex_unlock(&g_mm_lock);
+    } else snprintf(mem, sizeof mem, "memory history busy");
     snprintf(line, cap, "fault context:     NVK %s: TIC address 0x%llx %s%s (%s); %ux%ux%u %s, max mip %u, gobs/block h=%u d=%u, components 0x%x, header v%u; words %08x %08x %08x %08x %08x %08x %08x %08x",
              what, (unsigned long long)t.addr, expected ? (t.addr == expected ? "== the image's bytes" : "!= the image's bytes at 0x") : "(no expected address)", expected && t.addr != expected ? "" : "",
              mem, t.width, t.height, t.depth, nvmtl_tic_type_name(t.type), t.max_mip, t.gob_h, t.gob_d, t.components, t.version, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
@@ -6779,13 +6782,16 @@ static void nvmtl_fault_slot_report(uint64_t ptr, FILE *f)
     nvmtl_fx_emit_both(f, line);
     const nvmtl_sl_dummies d = { { g_dummyImg.view, NULL, nvmtl_heap_storage_dummy(), g_dummyTexView, g_dummyTexView } };   // the heap's storage dummy (2D array when it exists)
     lk = nvmtl_loss_mutex_lock(&g_sl_lock, "g_sl_lock");
-    { const int lm = nvmtl_loss_mutex_lock(&g_mm_lock, "g_mm_lock"); nvmtl_sl_report(&g_sl, &g_im, &g_vw, slot, &d, owner, &g_mm, nvmtl_fx_emit_both, f); if (lm) pthread_mutex_unlock(&g_mm_lock); }
+    // Both the history and its handle index can move on growth. Omit memory details on timeout.
+    { const int lm = nvmtl_loss_mutex_lock(&g_mm_lock, "g_mm_lock");
+      nvmtl_sl_report(&g_sl, &g_im, &g_vw, slot, &d, owner, lm ? &g_mm : NULL, nvmtl_fx_emit_both, f);
+      if (lm) pthread_mutex_unlock(&g_mm_lock); }
     const void *v2 = g_sl.s && slot < g_sl.n ? g_sl.s[slot].b[2].view : NULL, *v0 = g_sl.s && slot < g_sl.n ? g_sl.s[slot].b[0].view : NULL;
     uint64_t exp2 = 0, exp0 = 0;
     {   const nvmtl_im_entry *e2 = nvmtl_im_by_view(&g_im, &g_vw, v2), *e0 = nvmtl_im_by_view(&g_im, &g_vw, v0);
         const int lm = nvmtl_fx_lock_bounded(&g_mm_lock, 50);
-        if (e2) { const nvmtl_mm_entry *m = nvmtl_mm_by_mem(&g_mm, e2->mem); if (m && m->base) exp2 = m->base + e2->off; }
-        if (e0) { const nvmtl_mm_entry *m = nvmtl_mm_by_mem(&g_mm, e0->mem); if (m && m->base) exp0 = m->base + e0->off; }
+        if (lm && e2) { const nvmtl_mm_entry *m = nvmtl_mm_by_mem(&g_mm, e2->mem); if (m && m->base) exp2 = m->base + e2->off; }
+        if (lm && e0) { const nvmtl_mm_entry *m = nvmtl_mm_by_mem(&g_mm, e0->mem); if (m && m->base) exp0 = m->base + e0->off; }
         if (lm) pthread_mutex_unlock(&g_mm_lock); }
     if (lk) pthread_mutex_unlock(&g_sl_lock);
     if (nvmtl_nvk_layout_ok()) {
@@ -6930,9 +6936,11 @@ static void nvmtl_fault_file_write(nvk_cmdbuf *c)
     nvmtl_loss_section(f, "views");
     {   // every device memory with its base address and lifetime: what resolves a fault address to an image's bytes
         lk = nvmtl_loss_mutex_lock(&g_mm_lock, "g_mm_lock");
-        const uint32_t nmem = nvmtl_mm_dump(&g_mm, f); const uint64_t unb = g_mm.unbased, mlive = g_mm.live;
-        if (lk) pthread_mutex_unlock(&g_mm_lock);
-        nvlog_every("fault context: %u device memories written to the fault file (%llu alive, %llu without a base address) - tools/fault_resolve.py maps a fault address to its memory and image", nmem, (unsigned long long)mlive, (unsigned long long)unb);
+        if (lk) {
+            const uint32_t nmem = nvmtl_mm_dump(&g_mm, f); const uint64_t unb = g_mm.unbased, mlive = g_mm.live;
+            pthread_mutex_unlock(&g_mm_lock);
+            nvlog_every("fault context: %u device memories written to the fault file (%llu alive, %llu without a base address) - tools/fault_resolve.py maps a fault address to its memory and image", nmem, (unsigned long long)mlive, (unsigned long long)unb);
+        } else nvmtl_fx_emit_both(f, "fault context: memory history busy, dump skipped");
     }
     nvmtl_loss_section(f, "memories");
     nvmtl_heaps_dump(f, nvmtl_fx_emit_both);   // every live app heap: its struct, VkDeviceMemory, size, use, free ranges and park (NVMTLObjects.m)

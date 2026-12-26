@@ -2,6 +2,11 @@ NullMoth NVIDIA Metal driver — third-party components
 
 The licence texts below ship in the package's licenses/ folder and are installed to /Library/NullMoth/licenses.
 
+plugin/nvmtl_mem.h  Handle index adapted from andyli386/nvidia-macos-driver (GPL-3.0-only, see LICENSE),
+             https://github.com/andyli386/nvidia-macos-driver/commit/722c8ee251859793de8d385808dff48e287006fc
+             Original commit credited to "ChatGPT local experiment". Changes on 2026-12-26 include
+             incremental recovery after allocation failure and a fast path for the latest allocation.
+
 translator/  Based on metal2vulkan, Copyright (C) Anees Iqbal
              https://github.com/steelbrain/metal2vulkan
              Licensed under the GNU Lesser General Public License v3.0 or later

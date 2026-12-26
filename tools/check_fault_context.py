@@ -16,16 +16,16 @@ def read(n):
     except OSError: return ""
 vk = read("nvmtl_vk.c"); objc = read("NVMTLObjects.m"); hdr = read("nvmtl_fault_context.h"); vkh = read("nvmtl_vk.h"); dev = read("NVMTLDevice.m"); emb = read("NVMTLEmbedded.m")
 hooks = [
-    ("nvmtl_vk.c", r"nvmtl_fx_note_dispatch\(c, p\);\n\s*pvkCmdDispatch(Indirect)?\(", 4),   # threads, indirect tg, groups, indirect
+    ("nvmtl_vk.c", r"nvmtl_fx_note_dispatch\(c, p\);\n\s*(?:nvmtl_igw_note\(c, b, off, tg\);\n\s*)?pvkCmdDispatch(Indirect)?\(", 4),   # threads, indirect tg, groups, indirect
     ("nvmtl_vk.c", r"nvmtl_image_grace_reap\(\);", 1),                                       # NVMTL_IMAGE_GRACE: dead images reaped as submits finish
-    ("nvmtl_vk.c", r"c->fx_seq = g_cmd_submitted;", 1),
+    ("nvmtl_vk.c", r"c->fx_seq = nvmtl_life_submit\(\);", 1),
     ("nvmtl_vk.c", r"fault context: this command buffer's address page", 1),   # the binding-table pages by GPU address at device loss
     ("NVMTLObjects.m", r"nvmtl_vk_dispatch_key\(", 2),                        # both compute dispatch paths carry the kernel hash
     ("NVMTLDevice.m", r"nvlog_every\(\"pipeline key:", 1),                      # never throttled
     ("nvmtl_vk.c", r"nvmtl_heap_binding_refused\(", 4),
     ("nvmtl_vk.c", r"VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &si, NULL, NULL \}", 1),   # a dropped slot's storage descriptor goes back to the dummy                        # definition + compute + vertex + fragment: a module indexing a heap binding the heap lacks never runs
     ("nvmtl_vk.c", r"nvmtl_fx_bind_storage\(&c->fx", 1),
-    ("nvmtl_vk.c", r"nvmtl_fx_submit\(&g_fx, g_cmd_submitted", 1),
+    ("nvmtl_vk.c", r"nvmtl_fx_submit\(&g_fx, c->fx_seq,", 1),
     ("nvmtl_vk.c", r"nvmtl_fx_image_gone\(&g_fx, g_cmd_submitted", 1),
     ("nvmtl_vk.c", r"nvmtl_fx_slot_gone\(&g_fx, g_cmd_submitted", 1),
     ("nvmtl_vk.c", r"nvmtl_fx_dump\(\"", 2),                                              # queue submit failed, fence wait failed
@@ -63,7 +63,7 @@ hooks = [
     ("nvmtl_vk.c", r"holds handle 0x%016llx: bit 62", 1),                                # the full gpuResourceID the kernel masked
     ("nvmtl_vk.c", r"nvmtl_dwit_mark\(c, c->fx.total\);", 4),                           # a witness word after every compute dispatch form
     ("nvmtl_vk.c", r"nvmtl_dwit_mark\(c, 0x8000u", 1),                                   # and at every render pass end
-    ("nvmtl_vk.c", r"out->begin_id = \(uint32_t\)g_cmd_begun;", 1),
+    ("nvmtl_vk.c", r"out->begin_id = \(uint32_t\)nvmtl_life_begin\(\);", 1),
     ("nvmtl_vk.c", r"nvmtl_dwit_last\(c\)", 1),                                        # the faulting dispatch singled out at loss
     ("nvmtl_vk.c", r"nvmtl_sl_write\(&g_sl, k, 2, nvmtl_heap_storage_dummy\(\), 0\)", 1),   # the prefill is recorded (the heap's storage dummy)
     ("NVMTLObjects.m", r"nvmtl_vk_image_parked\(img\)", 2),                            # both parks
@@ -77,6 +77,13 @@ hooks = [
     ("nvmtl_vk.c", r"#define pvkFreeMemory\(d, m, a\) nvmtl_mem_free_rec", 1),
     ("nvmtl_vk.c", r"#define pvkBindImageMemory\(d, img, m, o\) nvmtl_mem_bind_image_rec", 1),
     ("nvmtl_vk.c", r"nvmtl_mb_find\(&g_mb, image->img, &bmem, &boff\)", 1),            # image records carry their real bind
+    ("nvmtl_vk.c", r"nvmtl_mm_lookup\(&g_mm, bmem\)", 1),
+    # The record array and handle index may move on growth. No lookup after a timed-out memory lock.
+    ("nvmtl_vk.c", r"lm \? nvmtl_mm_at\(&g_mm, addr\) : NULL", 1),
+    ("nvmtl_vk.c", r"if \(nvmtl_fx_lock_bounded\(&g_mm_lock, 50\)\) \{\s*nvmtl_mm_describe\(&g_mm,", 1),
+    ("nvmtl_vk.c", r"nvmtl_sl_report\(&g_sl, &g_im, &g_vw, slot, &d, owner, lm \? &g_mm : NULL,", 1),
+    ("nvmtl_vk.c", r"if \(lm && e[02]\) \{ const nvmtl_mm_entry \*m = nvmtl_mm_by_mem\(&g_mm,", 2),
+    ("nvmtl_vk.c", r"if \(lk\) \{\s*const uint32_t nmem = nvmtl_mm_dump\(&g_mm, f\)", 1),
     ("nvmtl_vk.c", r"nvmtl_mm_dump\(&g_mm, f\)", 1),
     ("nvmtl_vk.c", r"nvmtl_loss_section\(f, \"memories\"\)", 1),
     ("nvmtl_vk.c", r"nvmtl_heaps_dump\(f, nvmtl_fx_emit_both\)", 1),                   # every live app heap at loss
