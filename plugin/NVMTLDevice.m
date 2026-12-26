@@ -1596,12 +1596,19 @@ static uint64_t nvmtl_ic_env_u64(const char *name, uint64_t def)
     const char *e = getenv(name); if (!e || !*e) return def;
     char *end; const unsigned long long v = strtoull(e, &end, 10); return end == e ? def : v;
 }
+// 2026-12-26: reads on the import and release paths must see the same process-wide setting.
+static int g_ic_enabled;
+static void nvmtl_ic_configure(void)
+{
+    const char *e = getenv("NVMTL_SURF_IMPORT_CACHE");
+    g_ic_enabled = e && e[0] == '1';
+    nvlog("family VRAM import cache %s (NVMTL_SURF_IMPORT_CACHE=%s)", g_ic_enabled ? "on" : "off", e ?: "unset");
+}
 static int nvmtl_ic_on(void)
 {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_SURF_IMPORT_CACHE"); on = e && e[0] == '1';
-                  nvlog("family VRAM import cache %s (NVMTL_SURF_IMPORT_CACHE=%s)", on ? "on" : "off", e ?: "unset"); }
-    return on;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, nvmtl_ic_configure);
+    return g_ic_enabled;
 }
 static uint64_t nvmtl_ic_idle_ns(void) { static uint64_t v; static dispatch_once_t o; dispatch_once(&o, ^{ v = nvmtl_ic_env_u64("NVMTL_SURF_IMPORT_CACHE_IDLE_MS", 2000) * 1000000ull; }); return v; }
 static uint64_t nvmtl_ic_max_bytes(void)
@@ -1664,6 +1671,8 @@ static int nvmtl_ic_get(IOSurfaceRef surf, size_t need, nvk_buffer *out)
 // A wrapper lets go of its buffer: 1 = the cache owns it now, 0 = it was never cached (destroy it).
 static int nvmtl_ic_put(nvk_buffer *b)
 {
+    // nvmtl_ic_get cannot insert when disabled. Leave destruction to the wrapper as on a miss.
+    if (!nvmtl_ic_on()) return 0;
     unsigned char gone[NVMTL_IC_PAYLOAD];
     os_unfair_lock_lock(&g_ic_lock);
     const int r = nvmtl_ic_release(&g_ic, (uintptr_t)b->buf, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), gone);
