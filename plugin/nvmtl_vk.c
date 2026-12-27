@@ -6766,22 +6766,25 @@ static void nvmtl_fault_nvk_slot(uint32_t slot, uint32_t binding, const void *vi
 }
 static void nvmtl_fault_slot_report(uint64_t ptr, FILE *f)
 {
-    int lk;
     static uint32_t seen[64]; static unsigned nseen;
-    lk = nvmtl_loss_mutex_lock(&g_lv_lock, "g_lv_lock"); const nvmtl_lv_entry *e = nvmtl_lv_find(&g_lv, ptr); const nvmtl_lv_entry ec = e ? *e : (nvmtl_lv_entry){0}; if (lk) pthread_mutex_unlock(&g_lv_lock);
+    if (!nvmtl_loss_mutex_lock(&g_lv_lock, "g_lv_lock")) return;
+    const nvmtl_lv_entry *e = nvmtl_lv_find(&g_lv, ptr);
+    const nvmtl_lv_entry ec = e ? *e : (nvmtl_lv_entry){0};
+    pthread_mutex_unlock(&g_lv_lock);
     if (!ec.map || ec.hi - ptr < 16) return;
     uint64_t handle = 0;   // the texture's gpuResourceID as the app stored it
     if (!nvmtl_loss_read((const uint8_t *)ec.map + (ptr - ec.lo) + 8, &handle, sizeof handle, f)) return;
     const uint32_t slot = (uint32_t)handle & 0x1FFFFu;
     for (unsigned k = 0; k < nseen; k++) if (seen[k] == slot) return;
-    if (nseen < 64) seen[nseen++] = slot;
     char owner[200]; nvmtl_resid_describe_slot(slot, owner, sizeof owner);
     char line[300]; snprintf(line, sizeof line, "fault context: pointee 0x%llx +8 holds handle 0x%016llx: bit 62 (heap) %s, bit 63 (sampler) %s, bit 61 (pipeline) %s, low 32 0x%08x -> heap slot %u%s",
                              (unsigned long long)ptr, (unsigned long long)handle, handle & (1ull << 62) ? "SET" : "clear", handle & (1ull << 63) ? "set" : "clear", handle & (1ull << 61) ? "set" : "clear",
                              (uint32_t)handle, slot, handle & (1ull << 62) ? "" : " (NOT a heap token: a no-slot texture, sampler, pipeline or foreign value aliasing the slot)");
     nvmtl_fx_emit_both(f, line);
     const nvmtl_sl_dummies d = { { g_dummyImg.view, NULL, nvmtl_heap_storage_dummy(), g_dummyTexView, g_dummyTexView } };   // the heap's storage dummy (2D array when it exists)
-    lk = nvmtl_loss_mutex_lock(&g_sl_lock, "g_sl_lock");
+    if (!nvmtl_loss_mutex_lock(&g_sl_lock, "g_sl_lock")) return;
+    // Count the slot as reported only when its tables are safe to inspect.
+    if (nseen < 64) seen[nseen++] = slot;
     // Both the history and its handle index can move on growth. Omit memory details on timeout.
     { const int lm = nvmtl_loss_mutex_lock(&g_mm_lock, "g_mm_lock");
       nvmtl_sl_report(&g_sl, &g_im, &g_vw, slot, &d, owner, lm ? &g_mm : NULL, nvmtl_fx_emit_both, f);
@@ -6793,7 +6796,7 @@ static void nvmtl_fault_slot_report(uint64_t ptr, FILE *f)
         if (lm && e2) { const nvmtl_mm_entry *m = nvmtl_mm_by_mem(&g_mm, e2->mem); if (m && m->base) exp2 = m->base + e2->off; }
         if (lm && e0) { const nvmtl_mm_entry *m = nvmtl_mm_by_mem(&g_mm, e0->mem); if (m && m->base) exp0 = m->base + e0->off; }
         if (lm) pthread_mutex_unlock(&g_mm_lock); }
-    if (lk) pthread_mutex_unlock(&g_sl_lock);
+    pthread_mutex_unlock(&g_sl_lock);
     if (nvmtl_nvk_layout_ok()) {
         if (v2) nvmtl_fault_nvk_slot(slot, 2, v2, v2 == nvmtl_heap_storage_dummy() ? 0 : exp2, f);
         if (v0 && v0 != v2) nvmtl_fault_nvk_slot(slot, 0, v0, v0 == g_dummyImg.view ? 0 : exp0, f);
@@ -6823,10 +6826,10 @@ static void nvmtl_fault_slot_report(uint64_t ptr, FILE *f)
                 snprintf(line, sizeof line, "fault context:     TARGET SUMMARY: slot %u -> binding 2 index %u (arena memory #%u), binding 0 index %u (#%u); programmed pool %u, table alloc %u", slot, ti, nvmtl_nvk_arena_mem_index((uint64_t)ti * NVK_L_TIC_BYTES), si, nvmtl_nvk_arena_mem_index((uint64_t)si * NVK_L_TIC_BYTES), q_images, alloc);
                 nvmtl_fx_emit_both(f, line);
             }
-            const int ls = nvmtl_loss_mutex_lock(&g_sl_lock, "g_sl_lock");
+            if (!nvmtl_loss_mutex_lock(&g_sl_lock, "g_sl_lock")) return;
             if (ti) nvmtl_vw_index_history(&g_vw, &g_im, ti, v2, nvmtl_fx_emit_both, f);
             if (si && si != ti) nvmtl_vw_index_history(&g_vw, &g_im, si, v0, nvmtl_fx_emit_both, f);
-            if (ls) pthread_mutex_unlock(&g_sl_lock);
+            pthread_mutex_unlock(&g_sl_lock);
         }
     } else {
         if (v2 && v2 != nvmtl_heap_storage_dummy()) nvmtl_fault_tic_scan(v2, "binding 2 (storage)", f);
