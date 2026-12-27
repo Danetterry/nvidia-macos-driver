@@ -5,6 +5,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 headers=${1:?usage: bash build/ci_metal_plugin.sh <Mesa include directory> <fresh output directory>}
 out=${2:?output directory required}
 test "$(uname -s)" = Darwin || { echo 'macOS and Xcode are required' >&2; exit 2; }
+case "$(xcrun --sdk macosx --show-sdk-version)" in 26.*) ;; *) echo "macOS 26 SDK required by the upstream Metal protocols" >&2; exit 2 ;; esac
 test -f "$headers/vulkan/vulkan_core.h" || { echo 'Vulkan headers missing' >&2; exit 2; }
 headers=$(cd "$headers" && pwd)
 mkdir "$out"; out=$(cd "$out" && pwd)

@@ -14,7 +14,7 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 25
     env:
-      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
       PYTHONDONTWRITEBYTECODE: '1'
       MESA_REV: 90a959ebba9dbb36f2ea5176091c15d6ebdd0af0
     steps:
@@ -30,6 +30,7 @@ jobs:
           test "$(cat nvk/MESA_BASE)" = "${MESA_REV:0:8}"
           mkdir -p "$RUNNER_TEMP/nm-audit"
           sw_vers; xcodebuild -version; xcrun --show-sdk-version
+          test "$(xcrun --show-sdk-version)" = 26.2
       - name: Test the patched host paths
         run: |
           set -euo pipefail
@@ -76,24 +77,31 @@ jobs:
     env:
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
       NV_VERSION: '620.70.06'
+      NM_CI_MINVER: '15.5'
+      MINVER: '15.5'
       JOBS: '3'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
       - name: Compile and inspect the standalone display-policy driver
+        id: agdc
         run: |
           set -euo pipefail
           test "$(uname -m)" = x86_64
-          mkdir "$RUNNER_TEMP/nm-kernel"
+          mkdir -p "$RUNNER_TEMP/nm-kernel"
           out="$RUNNER_TEMP/nm-kernel"
           { git rev-parse HEAD; sw_vers; xcodebuild -version; xcrun --show-sdk-version; } | tee "$out/provenance.txt"
+          test "$(xcrun --show-sdk-version)" = 15.5
+          echo "compile/link probe only; minOS=$NM_CI_MINVER (SDK floor, not original release floor)" | tee -a "$out/provenance.txt"
           bash build/build_agdc.sh kexts/NVRMAGDC "$out/agdc" 2>&1 | tee "$out/agdc.log"
           f="$out/agdc/NVRMAGDC.kext/Contents/MacOS/NVRMAGDC"
           test "$(lipo -archs "$f")" = x86_64
           plutil -lint "$out/agdc/NVRMAGDC.kext/Contents/Info.plist"
           shasum -a 256 "$f" | tee "$out/agdc.sha256"
       - name: Fetch NVIDIA's published open kernel module sources at 620.70.06
+        id: nvidia
+        if: success() || steps.agdc.outcome == 'failure'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: NVIDIA/open-gpu-kernel-modules
@@ -101,6 +109,7 @@ jobs:
           path: _nvidia
           persist-credentials: false
       - name: Build RM, modeset and graphics modules without loading or packaging
+        if: ${{ !cancelled() && steps.nvidia.outcome == 'success' }}
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/nm-kernel"
@@ -128,5 +137,9 @@ jobs:
             ${{ runner.temp }}/nm-kernel/*.log
             ${{ runner.temp }}/nm-kernel/*.sha256
             ${{ runner.temp }}/nm-kernel/provenance.txt
+            ${{ runner.temp }}/nm-kernel/agdc/*.err
+            ${{ runner.temp }}/nm-kernel/nvrm/*.err
+            ${{ runner.temp }}/nm-kernel/fb/*.err
+            ${{ runner.temp }}/nm-kernel/accel/*/*.err
           retention-days: 3
           if-no-files-found: warn
