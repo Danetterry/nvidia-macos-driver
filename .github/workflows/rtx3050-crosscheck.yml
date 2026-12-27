@@ -1,0 +1,71 @@
+name: RTX 3050 cross-host Metal build
+on:
+  push:
+    branches: ['build/rtx3050-metal-crosscheck']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rtx3050-build-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  metal:
+    if: github.repository == 'Danetterry/nvidia-macos-driver' && github.ref == 'refs/heads/build/rtx3050-metal-crosscheck'
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      PYTHONDONTWRITEBYTECODE: '1'
+      MESA_REV: 90a959ebba9dbb36f2ea5176091c15d6ebdd0af0
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 3b1884191a42c5b353e1c56f27fd6665e92a3ac0
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check pinned source and the host image
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = 3b1884191a42c5b353e1c56f27fd6665e92a3ac0
+          test "$(uname -m)" = arm64
+          test "$(cat nvk/MESA_BASE)" = "${MESA_REV:0:8}"
+          mkdir -p "$RUNNER_TEMP/nm-audit"
+          sw_vers; xcodebuild -version; xcrun --show-sdk-version
+      - name: Test the patched host paths
+        run: |
+          set -euo pipefail
+          python3 tools/run_all_tests.py -j 3 test_memory_index test_memory_diagnostics test_shader_wait test_pretranslate test_import_cache test_import_release test_rtx3050_policy test_slots test_fault_context test_fault_slot_busy | tee "$RUNNER_TEMP/nm-audit/tests.log"
+          grep -Fx "10 passed, 0 failed, 0 skipped, 0 not run, of 10" "$RUNNER_TEMP/nm-audit/tests.log"
+          python3 tools/check_fault_context.py | tee -a "$RUNNER_TEMP/nm-audit/tests.log"
+      - name: Check out only Mesa headers at the upstream build revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: chaotic-cx/mesa-mirror
+          ref: 90a959ebba9dbb36f2ea5176091c15d6ebdd0af0
+          sparse-checkout: include
+          path: _mesa
+          persist-credentials: false
+      - name: Compile and verify x86_64 plug-in without loading it
+        run: |
+          set -euo pipefail
+          test "$(git -C _mesa rev-parse HEAD)" = "$MESA_REV"
+          bash build/ci_metal_plugin.sh _mesa/include "$RUNNER_TEMP/nm-audit/plugin"
+          git archive --format=tar.gz --output="$RUNNER_TEMP/nm-audit/metal-source.tar.gz" HEAD plugin licenses LICENSE NOTICE build/ci_metal_plugin.sh build/build_plugin_release.sh build/warn_ceiling.sh build/warnings.txt
+      - name: Save verified binary and corresponding source
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: metal-x86_64-3b1884191a42c5b353e1c56f27fd6665e92a3ac0-armhost
+          path: ${{ runner.temp }}/nm-audit/
+          retention-days: 3
+          if-no-files-found: error
+      - name: Save diagnostic logs only on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: build-diagnostics-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/nm-audit/**/*.log
+            ${{ runner.temp }}/nm-audit/**/provenance.txt
+            ${{ runner.temp }}/nm-audit/**/deployment.txt
+          retention-days: 3
+          if-no-files-found: warn
