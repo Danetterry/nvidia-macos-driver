@@ -1,0 +1,145 @@
+name: RTX 3050 cross-build on Apple Silicon
+on:
+  push:
+    branches: ['build/rtx3050-arm-audit']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rtx3050-arm-build-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  metal:
+    if: github.repository == 'Danetterry/nvidia-macos-driver' && github.ref == 'refs/heads/build/rtx3050-arm-audit'
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      PYTHONDONTWRITEBYTECODE: '1'
+      MESA_REV: 90a959ebba9dbb36f2ea5176091c15d6ebdd0af0
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check pinned source and the host image
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(uname -m)" = arm64
+          test "$(cat nvk/MESA_BASE)" = "${MESA_REV:0:8}"
+          mkdir -p "$RUNNER_TEMP/nm-audit"
+          sw_vers; uname -m; xcodebuild -version; xcrun --show-sdk-version
+          test "$(xcrun --show-sdk-version)" = 26.2
+      - name: Test the patched host paths
+        run: |
+          set -euo pipefail
+          python3 tools/run_all_tests.py -j 3 test_memory_index test_memory_diagnostics test_shader_wait test_pretranslate test_import_cache test_import_release test_rtx3050_policy test_slots test_fault_context test_fault_slot_busy | tee "$RUNNER_TEMP/nm-audit/tests.log"
+          grep -Fx "10 passed, 0 failed, 0 skipped, 0 not run, of 10" "$RUNNER_TEMP/nm-audit/tests.log"
+          python3 tools/check_fault_context.py | tee -a "$RUNNER_TEMP/nm-audit/tests.log"
+      - name: Check out only Mesa headers at the upstream build revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: chaotic-cx/mesa-mirror
+          ref: 90a959ebba9dbb36f2ea5176091c15d6ebdd0af0
+          sparse-checkout: include
+          path: _mesa
+          persist-credentials: false
+      - name: Compile and verify x86_64 plug-in without loading it
+        run: |
+          set -euo pipefail
+          test "$(git -C _mesa rev-parse HEAD)" = "$MESA_REV"
+          bash build/ci_metal_plugin.sh _mesa/include "$RUNNER_TEMP/nm-audit/plugin"
+          git archive --format=tar.gz --output="$RUNNER_TEMP/nm-audit/metal-source.tar.gz" HEAD plugin licenses LICENSE NOTICE build/ci_metal_plugin.sh build/build_plugin_release.sh build/warn_ceiling.sh build/warnings.txt
+      - name: Save verified binary and corresponding source
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: metal-x86_64-armhost-${{ github.sha }}
+          path: ${{ runner.temp }}/nm-audit/
+          retention-days: 3
+          if-no-files-found: error
+      - name: Save diagnostic logs only on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: build-diagnostics-armhost-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/nm-audit/**/*.log
+            ${{ runner.temp }}/nm-audit/**/provenance.txt
+            ${{ runner.temp }}/nm-audit/**/deployment.txt
+          retention-days: 3
+          if-no-files-found: warn
+
+  graphics-kexts:
+    if: github.repository == 'Danetterry/nvidia-macos-driver' && github.ref == 'refs/heads/build/rtx3050-arm-audit'
+    runs-on: macos-15
+    timeout-minutes: 100
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      NV_VERSION: '620.70.06'
+      NM_CI_MINVER: '15.5'
+      MINVER: '15.5'
+      JOBS: '2'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Compile and inspect the standalone display-policy driver
+        id: agdc
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          mkdir -p "$RUNNER_TEMP/nm-kernel"
+          out="$RUNNER_TEMP/nm-kernel"
+          { git rev-parse HEAD; sw_vers; uname -m; xcodebuild -version; xcrun --show-sdk-version; } | tee "$out/provenance.txt"
+          test "$(xcrun --show-sdk-version)" = 15.5
+          echo "compile/link probe only; minOS=$NM_CI_MINVER (SDK floor, not original release floor)" | tee -a "$out/provenance.txt"
+          bash build/build_agdc.sh kexts/NVRMAGDC "$out/agdc" 2>&1 | tee "$out/agdc.log"
+          f="$out/agdc/NVRMAGDC.kext/Contents/MacOS/NVRMAGDC"
+          test "$(lipo -archs "$f")" = x86_64
+          plutil -lint "$out/agdc/NVRMAGDC.kext/Contents/Info.plist"
+          shasum -a 256 "$f" | tee "$out/agdc.sha256"
+      - name: Fetch NVIDIA's published open kernel module sources at 620.70.06
+        id: nvidia
+        if: success() || steps.agdc.outcome == 'failure'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: NVIDIA/open-gpu-kernel-modules
+          ref: e6a2e01579fbbd1ca2ed43fef2ee2589e9bd8bd9
+          path: _nvidia
+          persist-credentials: false
+      - name: Build RM, modeset and graphics modules without loading or packaging
+        if: ${{ !cancelled() && steps.nvidia.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/nm-kernel"
+          test "$(git -C _nvidia rev-parse HEAD)" = e6a2e01579fbbd1ca2ed43fef2ee2589e9bd8bd9
+          bash tools/test_patch_chain.sh "$PWD/_nvidia" 2>&1 | tee "$out/patch-chain.log"
+          mkdir "$out/work"
+          bash build/build_rm620.sh "$out/work" "$PWD/_nvidia" 2>&1 | tee "$out/rm.log"
+          bash build/build_kms620.sh "$out/work" 2>&1 | tee "$out/kms.log"
+          export OGKM="$out/work/ogkm-$NV_VERSION"
+          NVRM_PRISTINE_OGKM="$PWD/_nvidia" bash build/build_nvrm.sh kexts/NVRM "$OGKM" "$out/nvrm" 2>&1 | tee "$out/nvrm.log"
+          bash build/fb_build.sh "$PWD/kexts" "$out/fb" 2>&1 | tee "$out/fb.log"
+          bash build/accel_build_all.sh "$PWD/kexts/NVRM" "$out/accel" 2>&1 | tee "$out/accel.log"
+          for k in nvrm/NVRM fb/NVRMFB accel/15/NVAccel accel/26/NVAccel; do
+            f="$out/$k.kext/Contents/MacOS/${k##*/}"
+            test "$(lipo -archs "$f")" = x86_64
+            plutil -lint "$out/$k.kext/Contents/Info.plist"
+            shasum -a 256 "$f"
+          done | tee "$out/graphics.sha256"
+      - name: Keep build logs and checksums; no KDK, firmware, package or installer
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: graphics-kext-audit-armhost-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/nm-kernel/*.log
+            ${{ runner.temp }}/nm-kernel/*.sha256
+            ${{ runner.temp }}/nm-kernel/provenance.txt
+            ${{ runner.temp }}/nm-kernel/agdc/*.err
+            ${{ runner.temp }}/nm-kernel/nvrm/*.err
+            ${{ runner.temp }}/nm-kernel/fb/*.err
+            ${{ runner.temp }}/nm-kernel/accel/*/*.err
+          retention-days: 3
+          if-no-files-found: warn
